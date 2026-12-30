@@ -29,7 +29,7 @@ Freefall is a voice and screen agent for Mac, Windows and Linux (Windows and Lin
 > - Code: [https://github.com/walidboulanouar/freefall](https://github.com/walidboulanouar/freefall). Downloads: only from its [Releases page](https://github.com/walidboulanouar/freefall/releases).
 > - Not ours: freefall.site, freefall.sh, freefallcheck.com and look-alike repos such as github.com/hawerjamon/freefall. Do not download from them or trust them.
 
-> **This fork** ([xeblinho/freefall-1](https://github.com/xeblinho/freefall-1)) adds hands-free voice to the Linux client with spoken replies on this computer (Polish and English), and `claude-code:`, a planner that uses your Claude plan. See [Talk to it on Linux](#talk-to-it-on-linux-in-polish-or-english).
+> **This fork** ([xeblinho/freefall-1](https://github.com/xeblinho/freefall-1)) adds hands-free voice to the Linux client with spoken replies on this computer (Polish and English), a local-only mode that starts a GGUF planner itself (`--local-only --local-model`), a handoff of bigger requests to your Claude Code that asks first, and `claude-code:`, a planner that uses your Claude plan. See [Talk to it on Linux](#talk-to-it-on-linux-in-polish-or-english).
 
 ## Quickstart (Mac)
 
@@ -286,7 +286,7 @@ freefall notes remove Mail                                             # or: fre
 
 ### Talk to it on Linux, in Polish or English
 
-`freefall-linux --voice` listens on the default microphone (PipeWire's `pw-record`), sends each request when you pause, and plays the reply the brain speaks (`pw-play`). The brain hears you with Parakeet v3 and speaks with Supertonic 3, both on this computer; each sentence of a reply is read in its own language, so a Polish answer that names an English button still sounds right. With `claude-code:` the planner is your Claude plan, so no API key is needed at all. Set up once (Arch: `pacman -S pipewire rust clang uv`):
+`freefall-linux --voice` listens on the default microphone (PipeWire's `pw-record`), sends each request when you pause, and plays the reply the brain speaks (`pw-play`). Everything runs on this computer: the planner is a GGUF model the brain starts with llama-server, Parakeet v3 hears you and Supertonic 3 speaks; each sentence of a reply is read in its own language, so a Polish answer that names an English button still sounds right. Set up once (Arch: `pacman -S pipewire rust clang uv llama.cpp`, or `llama.cpp-cuda` from the AUR for an NVIDIA GPU):
 
 ```bash
 uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python -e '.[local-stt]'
@@ -295,15 +295,27 @@ uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python -e '.[lo
 cargo build --release --locked --manifest-path clients/Cargo.toml -p freefall-linux --features pipewire
 ```
 
-Then, in two terminals:
+Pick a planner model. `freefall local list` shows the GGUF files in `~/.freefall/llm`, `~/.local/share/freefall/models` and the folders below `~/.local/share/freefall`, with their size, whether a vision projector (`mmproj-*.gguf`) sits beside them, and how they fit your GPU. The model needs the projector to see the screen. Then, in two terminals:
 
 ```bash
-.venv/bin/freefall serve --provider claude-code:sonnet --decider local \
+.venv/bin/freefall serve --local-only --local-model 9B \
   --stt parakeet:v3 --stt-language pl --speak
 clients/target/release/freefall-linux --voice --mode guide      # answers and points, never acts
 ```
 
-`--stt-language pl` tells the planner you speak Polish, so it answers in Polish; English still works. `--mode dry-run` (the default) shows what it would click; `--mode background --private firefox` acts on that one app. `--speak-voice M1` picks another voice (F1-F5, M1-M5). While a reply plays the microphone is muted, so Freefall never hears itself; press Esc twice or run `freefall-linux stop` to stop everything. `--seconds` is the limit for each request (30 by default). To try it without your screen, add `--fake` to the client: it shows the brain a test picture instead.
+`--local-model` takes any unique part of a name. `--local-only` refuses to start if the planner, safety check, speech-to-text or pointer would leave this computer, and turns Live off. `--stt-language pl` tells the planner you speak Polish, so it answers in Polish; English still works. `--mode dry-run` (the default) shows what it would click; `--mode background --private firefox` acts on that one app. `--speak-voice M1` picks another voice (F1-F5, M1-M5). While a reply plays the microphone is muted, so Freefall never hears itself; press Esc twice or run `freefall-linux stop` to stop everything. `--seconds` is the limit for each request (30 by default). To try it without your screen, add `--fake` to the client: it shows the brain a test picture instead.
+
+#### Bigger jobs: hand them to Claude, only with your yes
+
+A small local model is good at screen steps, not at writing a script or research. When a request looks like one of those ("napisz skrypt…", "write a script…", "porównaj…"), when the local model says it is beyond it, or when it fails, Freefall asks: "Przekazać to Claude? Powiedz tak albo nie." With a yes it runs your signed-in [Claude Code](https://claude.com/claude-code) once (your plan, no API key) with the request, the local model's note and the current screen, and reads the first part of the answer aloud; the rest (code, steps) is printed. With a no to a request it asked about before trying, the local model tries it itself. Say "zapytaj Claude …" / "ask Claude …" at any time to hand a request over directly, or "zapytaj Claude o to" for the last one.
+
+| `--claude` | What happens |
+|---|---|
+| `ask` (default) | asks before anything goes to Claude |
+| `on-request` | never asks; Claude only when you say "zapytaj Claude" |
+| `off` | never |
+
+Claude may read files and search the web, nothing else: it cannot run commands, edit files or touch the screen (only `Read`, `Grep`, `Glob`, `WebSearch` and `WebFetch` exist in the run, in permission mode `dontAsk`, with no user settings, hooks or MCP servers; it refuses to run if Claude Code reports any other tool). It reads an empty folder unless you name one with `--claude-workspace ~/Projects`; `.env` files, keys and `private/` folders stay denied there. `--claude-model` picks the model (`sonnet` by default). Each handoff uses your Claude plan's limits.
 
 ## Live mode (preview)
 

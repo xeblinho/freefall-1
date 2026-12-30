@@ -1236,6 +1236,9 @@ class BrainConfig:
     # The user's spoken language (ISO 639-1, "" = not set): a hint in the
     # planner prompt. Command words stay English whatever it is.
     language: str = ""
+    # A local planner may hand a request that is beyond it to Claude
+    # (handoff.py): the prompt tells it how to say so.
+    handoff: bool = False
     # Guide mode: the teaching prompt, and every line outside GUIDE_VERBS is
     # refused here before the safety gate or the client sees it. A turn that
     # does not ask to inspect ends the run: the user acts next.
@@ -9588,6 +9591,10 @@ class Brain:
             draw_visible=self.cfg.draw_visible,
             named=self.cfg.named_press,
         )
+        if self.cfg.handoff:
+            from ..handoff import HANDOFF_PROMPT
+
+            prompt += HANDOFF_PROMPT
         self._batch = planner_tools.enabled(self.provider, self.cfg.planner_tools, bool(self._escalate_reason))
         self._batch_stop = False
         surface = self._batch_surface() if self._batch else None

@@ -203,3 +203,22 @@ def check(kind: str, spec: object, cfg: Config) -> str:
         f"{kind} {spec!r} is not allowed: a caller can choose only {', '.join(repr(a) for a in allowed)}"
         f" (add others to {setting} in your config) or one that stays on this computer"
     )
+
+
+def local_only_problems(cfg: Config) -> list[str]:
+    """With `local_only`: what would still leave this computer, in plain words.
+    Empty means planner, escalation, checker, speech-to-text, pointer and
+    Live all stay here. Claude is no part of this: it is reached only through
+    a handoff the user agrees to (handoff.py)."""
+    problems = []
+    if not is_local("provider", cfg.provider, cfg):
+        problems.append(f"the planner {cfg.provider} is hosted: pick one with --local-model (freefall local list)")
+    if cfg.escalate_model and not is_local("provider", cfg.escalate_model, cfg):
+        problems.append(f"escalate_model {cfg.escalate_model} is hosted")
+    if not is_local("decider", cfg.decider, cfg):
+        problems.append(f"the safety checker {cfg.decider} is hosted: use --decider local")
+    if not stt_is_local(cfg.stt, cfg):
+        problems.append(f"speech-to-text {cfg.stt} is hosted: use --stt parakeet:v3")
+    if not _pointer_is_local(cfg):
+        problems.append(f"the pointer {cfg.pointer} is hosted")
+    return problems

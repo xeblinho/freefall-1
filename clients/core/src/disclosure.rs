@@ -181,6 +181,11 @@ fn recipients_with_jobs(
     created: &SessionCreated,
     base_url: &dyn Fn(&str) -> Option<String>,
 ) -> Vec<(String, Vec<&'static str>)> {
+    // A brain started local only checked every job's address itself, and
+    // refused to start otherwise; the screen and voice stay on this computer.
+    if created.local_only == Some(true) && created.screen_local == Some(true) && created.voice_local == Some(true) {
+        return Vec::new();
+    }
     // A job the brain did not report (an older brain) may leave the computer:
     // it is named as unknown. Speech-to-text the brain keeps here is not a job.
     let stt = if created.voice_local == Some(true) {
@@ -226,9 +231,15 @@ pub fn recipients(created: &SessionCreated, base_url: &dyn Fn(&str) -> Option<St
 /// One line for the start of a run: who receives what.
 pub fn line(created: &SessionCreated, base_url: &dyn Fn(&str) -> Option<String>) -> String {
     let to = recipients_with_jobs(created, base_url);
+    let claude = match created.handoff.as_deref() {
+        Some("ask") => "; Anthropic (Claude Code) gets a request only after you say yes",
+        Some("on-request") => "; Anthropic (Claude Code) gets a request only when you ask for Claude",
+        _ => "",
+    };
     if to.is_empty() {
-        return "hosted services: none, the brain's planner, safety check and speech-to-text stay on this computer"
-            .into();
+        return format!(
+            "hosted services: none, the brain's planner, safety check and speech-to-text stay on this computer{claude}"
+        );
     }
     format!(
         "hosted services the brain sends screen, text or audio to: {}",
@@ -298,6 +309,8 @@ mod tests {
             stt: Some(stt.into()),
             voice_local: Some(voice_local),
             voice_out: None,
+            local_only: None,
+            handoff: None,
             // What a brain with a local planner and safety check reports;
             // hosted companies are named whatever it says.
             screen_local: Some(true),
@@ -551,5 +564,27 @@ mod tests {
             assert_eq!(line_for(&c, &none, here), LOCAL_LINE, "{here}");
             assert!(recipients_for(&c, &none, here).is_empty(), "{here}");
         }
+    }
+
+    #[test]
+    fn a_local_only_brain_names_no_hosted_service_and_says_when_claude_is_used() {
+        let mut c = created("openai-compatible:qwen", "local", "parakeet:v3", true);
+        let none = |_: &str| None;
+        assert_eq!(
+            recipients(&c, &none),
+            vec!["the OpenAI-compatible server set in the brain's config".to_string()]
+        );
+        c.local_only = Some(true);
+        c.handoff = Some("ask".into());
+        assert!(recipients(&c, &none).is_empty());
+        let l = line(&c, &none);
+        assert!(l.starts_with("hosted services: none"), "{l}");
+        assert!(
+            l.ends_with("Anthropic (Claude Code) gets a request only after you say yes"),
+            "{l}"
+        );
+        // Not when the brain says the screen may leave after all.
+        c.screen_local = Some(false);
+        assert!(!recipients(&c, &none).is_empty());
     }
 }

@@ -114,6 +114,7 @@ def test_cli_reports_invalid_env_var_cleanly(monkeypatch, tmp_path, capsys):
 # Public #2070, #1758: a boolean environment variable is read strictly. Every
 # boolean setting the environment can set, with its default.
 BOOL_ENVS = [
+    ("FREEFALL_LOCAL_ONLY", "local_only", False),
     ("FREEFALL_DRY_RUN", "dry_run", True),
     ("FREEFALL_NAMED_PRESS", "named_press", True),
     ("FREEFALL_RISK_FAST_PATH", "risk_fast_path", True),

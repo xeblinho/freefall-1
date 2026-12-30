@@ -102,6 +102,11 @@ def _config_from_args(args) -> Config:
         "voice_hangover": getattr(args, "voice_hangover", None),
         "speak": getattr(args, "speak", None),
         "speak_voice": getattr(args, "speak_voice", None),
+        "local_model": getattr(args, "local_model", None),
+        "local_only": True if getattr(args, "local_only", False) else None,
+        "claude": getattr(args, "claude", None),
+        "claude_model": getattr(args, "claude_model", None),
+        "claude_workspace": getattr(args, "claude_workspace", None),
         "runs_dir": getattr(args, "runs_dir", None),
         "pointer": getattr(args, "pointer", None),
     }
@@ -1981,6 +1986,30 @@ def build_parser() -> argparse.ArgumentParser:
         "Install it first: freefall speech-model install supertonic:3",
     )
     serve.add_argument("--speak-voice", metavar="STYLE", help="Supertonic voice style: F1-F5 or M1-M5 (default F1)")
+    serve.add_argument(
+        "--local-model",
+        metavar="NAME",
+        help="plan with a GGUF model on this computer: the brain starts llama-server for it on 127.0.0.1 "
+        "(names: freefall local list; any unique part of a name works)",
+    )
+    serve.add_argument(
+        "--local-only",
+        action="store_true",
+        help="refuse to start if the planner, safety checker, speech-to-text or pointer is hosted; "
+        "Live is off. Claude is used only through a handoff you agree to (--claude)",
+    )
+    serve.add_argument(
+        "--claude",
+        choices=["ask", "on-request", "off"],
+        help="requests the local model cannot do: ask before handing them to your Claude Code (ask, "
+        "the default), only when you say 'ask Claude' (on-request), or never (off)",
+    )
+    serve.add_argument("--claude-model", metavar="MODEL", help="Claude model for handoffs (default sonnet)")
+    serve.add_argument(
+        "--claude-workspace",
+        metavar="DIR",
+        help="folder Claude may read during a handoff (default: an empty folder; it never edits or runs anything)",
+    )
     serve.add_argument("--runs-dir", help="write a JSONL timing log per app session here (local only)")
     serve.add_argument("--pointer", help="pointer lane for `point` lines: dexter or dexter:ws://host:port/ws")
     serve.add_argument(
@@ -2001,6 +2030,9 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["parakeet:v3", "canary:180m-flash", "whisper:small", "whisper:turbo", "supertonic:3"],
     )
     speech.set_defaults(func=cmd_speech_model)
+    local = sub.add_parser("local", help="planner models on this computer (GGUF files for llama-server)")
+    local.add_argument("action", nargs="?", default="list", choices=["list"])
+    local.set_defaults(func=cmd_local)
     mcp = sub.add_parser("mcp", help="expose local brain tools over stdio or HTTP")
     mcp.add_argument("--http", metavar="127.0.0.1:8766")
     mcp.set_defaults(func=cmd_mcp)
@@ -2308,6 +2340,53 @@ def run_until_terminated(main, *, grace=SHUTDOWN_GRACE_S, hard_stop=None) -> boo
     return ended_by_term
 
 
+def start_local_model(cfg):
+    """Start llama-server for cfg.local_model and plan with it (local_llm.py)."""
+    import atexit
+
+    from . import local_llm
+
+    model = local_llm.find(cfg.local_model)
+    note = local_llm.fit_note(model, local_llm.gpu_memory_mb(), local_llm.ram_available_mb())
+    print(
+        f"local model: {model.name}, {model.gb:.1f} GB, {'sees the screen' if model.vision else 'NO vision projector: it cannot see the screen'}; {note}",
+        flush=True,
+    )
+    server = local_llm.LocalServer(model, ctx=cfg.local_ctx)
+    server.start(lambda line: print(line, flush=True))
+    atexit.register(server.stop)
+    cfg.provider = f"openai-compatible:{model.name}"
+    cfg.base_urls = {**cfg.base_urls, "openai-compatible": server.base_url}
+    os.environ.pop("FREEFALL_OPENAI_COMPATIBLE_BASE_URL", None)  # this server, not one from the shell
+    return server
+
+
+def claude_line(cfg) -> str:
+    model = cfg.claude_model or "default model"
+    where = cfg.claude_workspace or "an empty folder"
+    return {
+        "ask": f"asks you before handing a request to Claude Code ({model}, reads {where}, never edits)",
+        "on-request": f"only when you say 'ask Claude' / 'zapytaj Claude' ({model}, reads {where}, never edits)",
+        "off": "off: requests stay with the local model",
+    }[cfg.claude]
+
+
+def cmd_local(args) -> int:
+    from . import local_llm
+
+    models = local_llm.scan()
+    vram, ram = local_llm.gpu_memory_mb(), local_llm.ram_available_mb()
+    gpu = f"GPU {vram / 1024:.0f} GB" if vram else "no NVIDIA GPU found"
+    print(f"planner models on this computer ({gpu}, {ram / 1024:.0f} GB RAM free now):" if ram else "planner models:")
+    if not models:
+        print("  none. Put a GGUF file (and its mmproj for vision) in ~/.freefall/llm")
+    for m in models:
+        eyes = "vision" if m.vision else "no vision"
+        print(f"  {m.name:<34} {m.gb:5.1f} GB  {eyes:<9}  {local_llm.fit_note(m, vram, ram)}")
+    print("use one: freefall serve --local-model NAME --local-only")
+    return 0
+
+
 def cmd_serve(args):
     from .server import bind_address, check_serve_host, serve
     from .typed_text import scrub_console
@@ -2330,6 +2409,26 @@ def cmd_serve(args):
 
         cfg.kept_local += keep_unnamed_local(cfg, "this brain sends data only to hosted services you named")
     print(interpreter_line(), flush=True)
+    server = None
+    if cfg.local_model:
+        try:
+            server = start_local_model(cfg)
+        except Exception as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+    if cfg.local_only:
+        from .safety.egress import keep_unnamed_local, local_only_problems
+
+        for note in keep_unnamed_local(cfg, "local_only is on"):
+            print(f"note: {note}", flush=True)
+        if problems := local_only_problems(cfg):
+            for why in problems:
+                print(f"error: local_only: {why}", file=sys.stderr)
+            if server is not None:
+                server.stop()
+            return 2
+        print("local only: planner, safety check and speech stay on this computer; Live is off", flush=True)
+    print(f"claude: {claude_line(cfg)}", flush=True)
     if cfg.provider_note:
         print(f"note: {cfg.provider_note}", flush=True)
     for note in serve_notes(cfg):

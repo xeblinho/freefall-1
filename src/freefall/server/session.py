@@ -14,7 +14,7 @@ from dataclasses import asdict, replace
 from io import BytesIO
 from pathlib import Path
 
-from .. import __version__, draw, instant
+from .. import __version__, draw, handoff, instant
 from ..app_notes import AppNotes
 from ..audio import local_speech
 from ..audio.local_speech import LocalSpeechError, is_local, voice_stays_local
@@ -631,6 +631,13 @@ class Session:
         # Spoken replies (audio/speak.py), set in create() when the brain
         # speaks (cfg.speak) and the client plays voice_out.
         self.speaker = None
+        # Claude handoff (handoff.py): the open "Hand it to Claude?" offer,
+        # the last request the local model could not do, the running Claude
+        # job, and the reason the planner gave this turn (its HANDOFF line).
+        self.claude_offer = None
+        self.claude_last = None
+        self.claude_job = None
+        self.handoff_reason = None
         # The Drive ask (drive.request): the one open request id, how it was
         # answered (voice or text, when the brain heard it), the request
         # counter, and the running task's deadline (the ask's wait is added).
@@ -703,8 +710,19 @@ class Session:
         await self.emit("say", text=decider_failure.ask_notice(cls))
 
     async def emit(self, kind, **data):
+        if kind in ("say", "say.partial") and getattr(self, "claude_offer", ...) is not ...:
+            # The local planner's HANDOFF line is for the brain, not the user
+            # (handoff.HANDOFF_PROMPT): never shown, never spoken.
+            text = data.get("text", "")
+            if kind == "say" and handoff.is_mark(text):
+                self.handoff_reason = handoff.reason(text)
+                return
+            if kind == "say.partial" and handoff.maybe_mark(text):
+                return
+        # A long answer (Claude's): only its start is read aloud (say_long).
+        spoken, self.spoken_part = getattr(self, "spoken_part", None), None
         if kind == "say" and self.speaker is not None:
-            self.speaker.say(data.get("text", ""))
+            self.speaker.say(data.get("text", "") if spoken is None else spoken)
         if self.ws is not None:
             # Errors, task records, the status label and live state: no key
             # reaches the client. Only those: computer.commands carries the
@@ -890,6 +908,8 @@ class Session:
             **({"target_switch": True} if "target.switch" in self.capabilities else {}),
             **({"owner_proof": self.owner_proof} if self.owner_proof else {}),
             **({"voice_out": True} if self.speaker is not None else {}),
+            **({"local_only": True} if getattr(self.cfg, "local_only", False) else {}),
+            **({"handoff": self.cfg.claude} if getattr(self.cfg, "claude", "off") != "off" else {}),
         )
         await self.emit("computer.label.updated", label=self.status)
         # Answered: the app starts its screen capture now, and the task path
@@ -1175,13 +1195,15 @@ class Session:
                 return
             if await self.answers_drive(text, "voice"):
                 return  # a yes or no to the open Drive ask, not a new task
+            if await self.answers_claude(text):
+                return  # "ask Claude ...", or a yes or no to the Claude offer
             if self.live is not None or self._live_starting:
                 # A recording that ended as Live came on: Live hears the user
                 # now, so it starts no planner task next to it. A stop word
                 # and a Drive answer above still count.
                 await self.emit("error", code="audio", message=LIVE_HEARS_NOW)
                 return
-            if not self.guard_tripped():
+            if not self.guard_tripped() and not await self.offer_first(text):
                 await self.start(text, user=True)  # spoken by the user
         except MissingSTTKey as exc:
             await self.audio_error(
@@ -1334,6 +1356,8 @@ class Session:
                     await self.heard(d["text"])
                 elif not replay and await self.answers_drive(d["text"], "text"):
                     pass  # a yes or no to the open Drive ask, not a new task
+                elif not replay and await self.answers_claude(d["text"]):
+                    pass  # "ask Claude ...", or a yes or no to the Claude offer
                 elif not replay and not required and (self.planning_busy() or self.stopping) and is_stop(d["text"]):
                     if not self.stopping:
                         await self.stop()  # typed "stop" while a task runs: as when it is said, not the next task
@@ -1342,7 +1366,8 @@ class Session:
                     # Typed by the user, unless it is a History replay: a replayed
                     # title may be model text, so it never becomes a user task.
                     # It may also have been spoken, so it is not marked typed.
-                    await self.start(d["text"], user=not replay, typed=not replay)
+                    if replay or required or not await self.offer_first(d["text"]):
+                        await self.start(d["text"], user=not replay, typed=not replay)
             case "client.state":
                 held = d.get("held", [])
                 if not isinstance(held, list) or not all(isinstance(k, str) for k in held):
@@ -1623,6 +1648,7 @@ class Session:
                 app_response_timeout_s=cfg.app_response_timeout_s,
                 coordinate_space=cfg.coordinate_space,
                 language=cfg.stt_language,
+                handoff=planned and getattr(cfg, "claude", "off") != "off" and egress.is_local("provider", spec, cfg),
                 guide=guide,
                 platform=self.platform,
                 app_client=not self.local,
@@ -2206,10 +2232,148 @@ class Session:
             await self.emit("error", code=code, message=str(exc))
         except Exception as exc:
             await self.task_crashed(t, exc)
+        with suppress(Exception):  # an offer must never keep the task from ending
+            await self.after_local(t, locals().get("result"), b)
         self.tasks.done(t.id)
         self.current = None
         await self.publish_tasks(t.id, candidate)
         await self.label("Listening")
+
+    # ------------------------------------------------------- Claude handoff
+    def spoken_language(self) -> str:
+        lang = (getattr(self.cfg, "stt_language", "") or "").lower()
+        return lang if lang in handoff.LINES else "en"
+
+    async def after_local(self, t, result, b) -> None:
+        """A user's request the local planner handed back (HANDOFF) or could
+        not finish: offer Claude ("ask"), name it ("on-request"), or nothing."""
+        why, self.handoff_reason = self.handoff_reason, None
+        mode = getattr(self.cfg, "claude", "off")
+        if t.id not in self.user_tasks or self.stopping or getattr(self, "closing", False):
+            return
+        spec = getattr(getattr(b, "provider", None), "name", "") or self.cfg.provider
+        from .dispatch import scripted as is_scripted
+
+        if is_scripted(spec) or not egress.is_local("provider", spec, self.cfg):
+            return  # a hosted planner: Claude would not be "bigger"
+        failed = result is None or result.status not in ("done", "asked")
+        if why is None and not failed:
+            return
+        lang = self.spoken_language()
+        tried = why or (failure_message(result) if result is not None else "")
+        self.claude_last = handoff.Offer(t.title, tried, lang)
+        if why is not None:
+            # The planner's say line was hidden: the task ends with this note.
+            self.tasks.note(f"Too big for the local model: {why}"[:300], t.id)
+        if mode == "ask":
+            self.claude_offer = self.claude_last
+            key = "offer" if why is not None else "offer_failed"
+            await self.emit("say", text=handoff.line(key, lang, why=why or ""))
+        elif why is not None:
+            await self.emit("say", text=handoff.line("hint" if mode == "on-request" else "off", lang, why=why))
+
+    async def answers_claude(self, text: str) -> bool:
+        """The words are for the handoff: "ask Claude ...", or a yes or no to
+        the open offer. Anything else closes the offer and goes on as before."""
+        lang = self.spoken_language()
+        offer, self.claude_offer = getattr(self, "claude_offer", None), None
+        asked = handoff.direct(text)
+        if asked is not None:
+            if self.cfg.claude == "off":
+                await self.claude_note(text, handoff.line("off", lang, why=""))
+                return True
+            base = offer or getattr(self, "claude_last", None)
+            if asked:
+                job = handoff.Offer(asked, base.tried if base and base.task in asked else "", lang)
+            elif base is not None:
+                job = base
+            else:
+                await self.claude_note(text, handoff.line("nothing", lang))
+                return True
+            await self.start_claude(job)
+            return True
+        if offer is not None and (yes := handoff.answer(text)) is not None:
+            if yes:
+                await self.start_claude(offer)
+            elif offer.local_first:
+                await self.start(offer.task, user=True)  # "no": the local model tries
+            else:
+                await self.claude_note(text, handoff.line("declined", lang))
+            return True
+        return False
+
+    async def offer_first(self, text: str) -> bool:
+        """A request that is plainly bigger than screen steps: with claude =
+        "ask", ask before the local model starts on it. True when asked."""
+        if getattr(self.cfg, "claude", "off") != "ask" or not handoff.looks_big(text):
+            return False
+        spec = self.cfg.provider
+        from .dispatch import scripted as is_scripted
+
+        if self.planning_busy() or is_scripted(spec) or not egress.is_local("provider", spec, self.cfg):
+            return False
+        lang = self.spoken_language()
+        self.claude_offer = self.claude_last = handoff.Offer(text, "", lang, local_first=True)
+        await self.claude_note(text, handoff.line("offer_first", lang))
+        return True
+
+    async def claude_note(self, title: str, said: str) -> None:
+        """A reply with no work behind it, as a finished user task, so a client
+        waiting for the request's task hears it and goes on."""
+        t = self.tasks.add(title[:300])
+        self.user_tasks.add(t.id)
+        await self.emit("say", text=said)
+        self.tasks.note(said, t.id)
+        self.tasks.done(t.id)
+        await self.publish_tasks(t.id)
+
+    async def start_claude(self, job: "handoff.Offer") -> None:
+        lang = job.language
+        if self.claude_job is not None and not self.claude_job.done():
+            await self.claude_note(
+                job.task,
+                "Claude wciąż pracuje nad poprzednią prośbą."
+                if lang == "pl"
+                else "Claude is still on the last request.",
+            )
+            return
+        t = self.tasks.add(f"{handoff.TITLE}{job.task}"[:300])
+        self.user_tasks.add(t.id)
+        await self.publish_tasks()
+        await self.emit("say", text=handoff.line("start", lang))
+        newest = self.ring.newest()
+        jpeg = newest.jpeg if newest is not None and not self.frame_hold(newest) else None
+        from ..audio.stt import language_name
+
+        worker = handoff.ClaudeWorker(
+            self.cfg.claude_model, self.cfg.claude_workspace, language_name(lang) if lang != "en" else "English"
+        )
+        log(f"task {t.id}: handed to Claude ({self.cfg.claude_model or 'default model'})")
+
+        async def run():
+            try:
+                answer = await worker.run(job, jpeg)
+                self.spoken_part = handoff.spoken_part(answer)
+                await self.emit("say", text=answer[:6000])
+                self.tasks.note(answer[:2000], t.id)
+                log(f"task {t.id}: Claude answered ({len(answer)} chars)")
+            except asyncio.CancelledError:
+                await worker.stop()
+                self.stopped.add(t.id)
+                self.tasks.note("Stopped", t.id)
+                raise
+            except Exception as exc:
+                message = handoff.line("failed", lang, error=error_text(exc))[:300]
+                self.stopped.add(t.id)
+                self.tasks.note(message, t.id)
+                log(f"task {t.id}: Claude failed: {error_text(exc)}")
+                await self.emit("say", text=message)
+            finally:
+                self.tasks.done(t.id)
+                with suppress(Exception):
+                    await self.publish_tasks(t.id)
+
+        self.claude_job = asyncio.create_task(run())
 
     async def task_crashed(self, t, exc: Exception) -> None:
         """An unexpected exception ended the task: name it instead of a bare "Task failed"."""
@@ -2828,6 +2992,12 @@ class Session:
                 log(f"refused live.start: {exc}")
                 await self.emit("live.state", on=False, provider=redact(provider[:256]), error=str(exc))
                 raise LiveStartError(str(exc)) from None
+        if getattr(cfg, "local_only", False) and split_spec(spec)[0] != "fake":
+            # Live streams the screen and the microphone to a hosted model.
+            why = "local_only is on: Live would send the screen and your voice off this computer"
+            log(f"refused live.start: {why}")
+            await self.emit("live.state", on=False, provider=redact(spec[:256]), error=why)
+            raise LiveStartError(why)
         if voice_stays_local(cfg) and split_spec(spec)[0] != "fake":
             # Live streams the microphone to its model; "voice stays on this
             # Mac" (stt = whisper-local) rules that out, so refuse in code.
@@ -3114,7 +3284,9 @@ class Session:
             # planning failure that landed while the client was going away does
             # not also leave "Task exception was never retrieved" in brain.log.
             jobs = [
-                job for job in (self.transcription, self.list_job, self.job) if job and job != asyncio.current_task()
+                job
+                for job in (self.transcription, self.list_job, self.job, getattr(self, "claude_job", None))
+                if job and job != asyncio.current_task()
             ]
             cancelled = [job for job in jobs if not job.done()]
             for job in cancelled:

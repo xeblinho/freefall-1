@@ -411,6 +411,14 @@ pub struct SessionCreated {
     /// Speech-to-text runs on this computer. Absent from older brains.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice_local: Option<bool>,
+    /// The brain was started local only: planner, safety check and
+    /// speech-to-text were checked to stay on this computer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_only: Option<bool>,
+    /// "ask" or "on-request": a request may go to the user's Claude Code
+    /// (Anthropic) after a yes, or when the user asks for Claude.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<String>,
     /// The brain speaks its say lines and sends them as voice_out media
     /// (kind 3). Absent when it does not (older brains, `speak` off).
     #[serde(default, skip_serializing_if = "Option::is_none")]

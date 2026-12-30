@@ -198,6 +198,13 @@ _CWD_CONFIG_REFUSED = frozenset(
         # "floor" drops every ask but sends, deletes, purchases, payments
         # and credentials.
         "gate_profile",
+        # A cloned repo must not send requests to Claude, widen what it
+        # reads, or turn local-only off.
+        "local_only",
+        "local_model",
+        "claude",
+        "claude_model",
+        "claude_workspace",
         "drive_allowed",
         "pointer",
         "dexter_url",
@@ -425,6 +432,20 @@ class Config:
     # clients that announce the voice.out capability (freefall-linux --voice).
     speak: str = ""
     speak_voice: str = "F1"  # Supertonic voice style: F1-F5, M1-M5
+    # Only models on this computer plan, check, hear and speak (local_llm.py,
+    # safety/egress.py): a hosted planner, checker, speech service or Live is
+    # refused at start. Claude is reached only through a handoff (below).
+    local_only: bool = False
+    # A GGUF planner the brain starts with llama-server: a name from
+    # `freefall local list` (any unique part of it).
+    local_model: str = ""
+    local_ctx: int = 16384
+    # Bigger requests go to the user's Claude Code (handoff.py): "ask" asks
+    # first, "on-request" only when the user says "ask Claude", "off" never.
+    claude: str = "ask"
+    claude_model: str = "sonnet"
+    # The folder Claude may read in a handoff; "" = an empty folder.
+    claude_workspace: str = ""
 
     # live mode (README: Live mode)
     live_provider: str = "gemini-live:gemini-live-1"
@@ -915,6 +936,8 @@ def load_config(
         raise ConfigError(
             f"ring_size must be between 1 and {sys.maxsize} (check FREEFALL_RING_SIZE or the config file)"
         )
+    if cfg.claude not in ("ask", "on-request", "off"):
+        raise ConfigError("claude must be ask, on-request or off (check --claude, FREEFALL_CLAUDE or the config file)")
     if cfg.planner_tools not in ("auto", "on", "off"):
         raise ConfigError("planner_tools must be auto, on or off")
     cfg.escalate_model = cfg.escalate_model.strip()

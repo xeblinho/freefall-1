@@ -647,9 +647,14 @@ impl OwnTask {
 ///
 /// Captures as soon as `window_changed` says a window of the target was
 /// mapped or unmapped ([`RunHooks::window_changed`]).
+/// A task the brain handed to Claude (its title starts with this) may take
+/// minutes: it gets [`HANDOFF_BUDGET`] instead of `--seconds`.
+pub const HANDOFF_TITLE: &str = "Claude: ";
+pub const HANDOFF_BUDGET: Duration = Duration::from_secs(660);
+
 fn wait_for_task_watching<T: Transport>(
     c: &mut Client<T>,
-    budget: Duration,
+    mut budget: Duration,
     mut elapsed: impl FnMut() -> Duration,
     window_changed: &mut dyn FnMut() -> bool,
 ) -> Result<(), String> {
@@ -684,11 +689,16 @@ fn wait_for_task_watching<T: Transport>(
             return Ok(()); // Esc twice while a batch ran
         }
         match event {
-            Some(BrainEvent::TaskUpdated(t)) if own.is_own(&t) => match t.state.as_str() {
-                "done" => return Ok(()),
-                "stopped" => return Err("task stopped".into()),
-                _ => {}
-            },
+            Some(BrainEvent::TaskUpdated(t)) if own.is_own(&t) => {
+                if t.title.starts_with(HANDOFF_TITLE) {
+                    budget = budget.max(HANDOFF_BUDGET);
+                }
+                match t.state.as_str() {
+                    "done" => return Ok(()),
+                    "stopped" => return Err("task stopped".into()),
+                    _ => {}
+                }
+            }
             // The brain refused the request before any task existed: no task
             // will ever end, so stop now with its words instead of waiting
             // out --seconds and saying "timed out".

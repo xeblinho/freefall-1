@@ -339,6 +339,8 @@ mod tests {
             stt: Some("off".into()),
             voice_local: Some(false),
             voice_out: None,
+            local_only: None,
+            handoff: None,
             screen_local,
             owner_proof: None,
         };
