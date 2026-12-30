@@ -40,6 +40,9 @@ pub struct Args {
     /// Send password manager windows as they are (`--show-password-managers`);
     /// by default every frame blacks them out.
     pub show_password_managers: bool,
+    /// Listen on the microphone instead of `--text`: each pause ends a
+    /// request, and the next one is heard after its task (`--voice`).
+    pub voice: bool,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -52,6 +55,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         seconds: 30,
         yes: false,
         show_password_managers: false,
+        voice: false,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -71,6 +75,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--fake" => a.fake = true,
             "--yes" => a.yes = true,
             "--show-password-managers" => a.show_password_managers = true,
+            "--voice" => a.voice = true,
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
@@ -93,6 +98,9 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     }
     if a.text.as_ref().is_some_and(|text| text.trim().is_empty()) {
         return Err("--text needs a non-empty request".into());
+    }
+    if a.voice && a.text.is_some() {
+        return Err("--voice listens for the requests: leave out --text".into());
     }
     Ok(a)
 }
@@ -123,8 +131,10 @@ fn startup_private_display(
 const REPEATED_TEXT: &str = "--text was given more than once: this client takes one --text per run \
      (for several tasks, put them in one --text as a numbered list, one task per line)";
 
-pub const USAGE: &str = "usage: [--fake] [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes] [--show-password-managers]
-Without --text, check the brain connection and exit. The default mode is dry-run.
+pub const USAGE: &str = "usage: [--fake] [--brain URL] [--text TEXT | --voice] [--mode dry-run|background|guide] [--private NAME] [--seconds N] [--yes] [--show-password-managers]
+Without --text or --voice, check the brain connection and exit. The default mode is dry-run.
+--voice listens on the microphone: talk, pause, and the request goes to the brain; its spoken
+replies play here when the brain speaks (freefall serve --speak). --seconds is per request.
 --fake uses a simulated desktop. It does not select an offline model.";
 
 /// Handle help and argument errors before opening any desktop backend.
@@ -228,6 +238,8 @@ pub struct RunHooks {
     /// regular check, so a hidden window's hold reaches the brain within a
     /// read, not up to a second later (public #3401). None: regular checks only.
     pub window_changed: Option<WindowChanged>,
+    /// The microphone and player of a `--voice` run (None: no voice here).
+    pub voice: Option<crate::voice::VoiceIo>,
 }
 
 /// See [`RunHooks::window_changed`].
@@ -243,6 +255,7 @@ impl RunHooks {
             consent: None,
             owner_token: None,
             window_changed: None,
+            voice: None,
         }
     }
 }
@@ -281,6 +294,10 @@ pub fn run_with_output(
     let verified = cfg.owner_token.is_some();
     cfg.mode = a.mode;
     cfg.hide_password_managers = !a.show_password_managers;
+    if a.voice && hooks.voice.is_none() {
+        return Err(NO_MICROPHONE.into());
+    }
+    cfg.voice_out = hooks.voice.as_ref().is_some_and(|v| v.player.is_some());
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
         let display = if picks_private_display(cfg.platform.as_deref()) {
@@ -329,10 +346,10 @@ pub fn run_with_output(
     // Start menu check) only checks the connection and sends no frame. The
     // binaries give such a run the fake backends, so no screen backend (on
     // Wayland, the screen-share dialog) is even opened.
-    let Some(text) = &a.text else {
+    if a.text.is_none() && !a.voice {
         output(NO_SCREEN_SENT.into());
         return Ok(());
-    };
+    }
     // The brain has no key for its model: say how to fix it first, before the
     // consent question and the first capture (public #2555), instead of only
     // after both. The run goes on: instant commands ("scroll down", "type
@@ -360,9 +377,18 @@ pub fn run_with_output(
         // no trace: the run exited 0 with nothing on screen (#793).
         output("first capture sent no frame".into());
     }
+    let mut window_changed = hooks.window_changed.take().unwrap_or_else(|| Box::new(|| false));
+    let Some(text) = &a.text else {
+        let io = hooks.voice.take().ok_or(NO_MICROPHONE)?;
+        if created.voice_out == Some(true) && c.cfg.voice_out {
+            output("spoken replies: on".into());
+        } else if c.cfg.voice_out {
+            output("spoken replies: off (start the brain with --speak to hear them)".into());
+        }
+        return voice_loop(&mut c, io, a, &mut *window_changed, &mut output);
+    };
     c.send_text(text)?;
     let start = Instant::now();
-    let mut window_changed = hooks.window_changed.take().unwrap_or_else(|| Box::new(|| false));
     let outcome = wait_for_task_watching(
         &mut c,
         Duration::from_secs(a.seconds),
@@ -394,6 +420,118 @@ pub fn run_with_output(
         output(line);
     }
     outcome
+}
+
+/// `--voice` without a microphone in this build or on this OS.
+pub const NO_MICROPHONE: &str = "--voice needs a microphone: this client has none here";
+/// Printed whenever the run waits for the next spoken request.
+pub const LISTENING: &str = "listening: talk, then pause (Esc twice or Ctrl+C ends the run)";
+
+/// The `--voice` run: listen, stream the speech, end it at the pause, wait
+/// for the task, print what happened, and listen again. Ends with Ok when
+/// the user pressed Esc twice, with an error when the brain or the
+/// microphone went away. A request that fails (timed out, stopped by the
+/// brain, nothing heard) is printed and the run listens again.
+fn voice_loop<T: Transport>(
+    c: &mut Client<T>,
+    mut io: crate::voice::VoiceIo,
+    a: &Args,
+    window_changed: &mut dyn FnMut() -> bool,
+    output: &mut dyn FnMut(String),
+) -> Result<(), String> {
+    use crate::voice::{ECHO_TAIL, Vad, VadEvent};
+
+    if let Some(player) = io.player.take() {
+        c.set_player(player);
+    }
+    loop {
+        output(LISTENING.into());
+        io.mic.flush();
+        let mut vad = Vad::new();
+        let mut spoke = false;
+        loop {
+            c.poll_user()?;
+            if c.stopped() {
+                output("stopped: Esc pressed twice".into());
+                return Ok(());
+            }
+            // Keep reading the brain (keepalive pings, the end of a spoken reply).
+            c.pump(Duration::from_millis(1))?;
+            let Some(chunk) = io.mic.read(Duration::from_millis(30))? else {
+                continue;
+            };
+            if c.voice_playing(ECHO_TAIL) {
+                // The reply's own sound: never a request. Speech that began
+                // before it is dropped too (the brain would hear half of it).
+                if vad.talking() {
+                    vad.reset();
+                }
+                continue;
+            }
+            for event in vad.feed(&chunk) {
+                match event {
+                    VadEvent::Quiet => {}
+                    VadEvent::Start(pcm) | VadEvent::Speech(pcm) => c.send_audio(&pcm)?,
+                    VadEvent::End(pcm) => {
+                        c.send_audio(&pcm)?;
+                        spoke = true;
+                    }
+                }
+            }
+            if spoke {
+                break;
+            }
+        }
+        // The frame the request is planned on, then the end of the speech.
+        c.capture_once()?;
+        c.end_audio()?;
+        let heard_before = c.heard.len();
+        let start = Instant::now();
+        let outcome = wait_for_task_watching(c, Duration::from_secs(a.seconds), || start.elapsed(), window_changed);
+        for title in c.heard.drain(heard_before..).collect::<Vec<_>>() {
+            output(format!("heard: {title}"));
+        }
+        for r in std::mem::take(&mut c.results) {
+            output(result_line(&r));
+        }
+        for s in std::mem::take(&mut c.said) {
+            output(format!("say: {s}"));
+        }
+        for line in log_lines("log", c.log.drain(..)) {
+            output(line);
+        }
+        if c.stopped() {
+            output("stopped: Esc pressed twice".into());
+            c.release_input();
+            return Ok(());
+        }
+        match outcome {
+            Ok(()) => {}
+            // The request ended without a task, or its task did not finish:
+            // say so and take the next one.
+            Err(e) if e == TASK_TIMEOUT || e == "task stopped" || !is_connection_error(&e) => {
+                output(format!("not done: {e}"));
+            }
+            Err(e) => return Err(e),
+        }
+        c.release_input();
+    }
+}
+
+/// Errors that end the session itself (the brain closed or the socket failed),
+/// as opposed to one request's outcome.
+fn is_connection_error(e: &str) -> bool {
+    let e = e.to_ascii_lowercase();
+    [
+        "closed",
+        "connection",
+        "socket",
+        "broken pipe",
+        "reset by peer",
+        "peer gone",
+    ]
+    .iter()
+    .any(|w| e.contains(w))
 }
 
 /// What a dry-run result line says: the line was only planned.
@@ -555,6 +693,9 @@ fn wait_for_task_watching<T: Transport>(
             // will ever end, so stop now with its words instead of waiting
             // out --seconds and saying "timed out".
             Some(BrainEvent::Error(e)) if REFUSED_REQUEST.contains(&e.code.as_str()) => return Err(e.message),
+            // A spoken request the brain did not take (no speech heard, a
+            // cut-off "open", no speech model): no task will start.
+            Some(BrainEvent::Error(e)) if e.code.starts_with("audio") => return Err(e.message),
             _ => {}
         }
         // A read can cross both the refresh interval and the task timeout.
@@ -628,6 +769,115 @@ mod tests {
             ]
         );
         assert!(log_lines("capture", Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn voice_streams_speech_ends_it_at_the_pause_and_plays_the_spoken_reply() {
+        use crate::media::{self, MediaKind};
+        use crate::protocol::{encode, ev};
+        use crate::transport::{Incoming, mem_pair};
+        use crate::voice::{FakeMic, VoiceIo, speechy, tone};
+        use serde_json::{Value, json};
+        use std::sync::{Arc, Mutex};
+
+        let (transport, mut brain) = mem_pair();
+        let brain_side = std::thread::spawn(move || {
+            let recv =
+                |brain: &mut crate::transport::MemTransport| brain.recv(Duration::from_secs(5)).unwrap().unwrap();
+            let Incoming::Text(create) = recv(&mut brain) else {
+                panic!()
+            };
+            let create: Value = serde_json::from_str(&create).unwrap();
+            let caps = create["data"]["capabilities"].as_array().unwrap();
+            assert!(caps.iter().any(|c| c == "voice.out"), "{caps:?}");
+            let created = json!({"session": "s_1", "brain": "test", "voice_out": true});
+            brain
+                .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+                .unwrap();
+            // Audio frames until the end of the utterance; frames and state are ignored.
+            let mut audio = 0;
+            loop {
+                match recv(&mut brain) {
+                    Incoming::Binary(b) => {
+                        let (kind, _, _, pcm) = media::decode(&b).unwrap();
+                        if kind == MediaKind::AudioIn {
+                            audio += pcm.len();
+                        }
+                    }
+                    Incoming::Text(t) if t.contains(ev::INPUT_AUDIO_END) => break,
+                    Incoming::Text(_) => {}
+                    Incoming::Closed => panic!("closed"),
+                }
+            }
+            let task =
+                |state: &str| json!({"task_id": 7, "state": state, "title": "Otwórz Firefoxa", "origin": "user"});
+            brain
+                .send_text(encode("task.updated", Some("s_1"), 0.1, 2, &task("active")))
+                .unwrap();
+            brain
+                .send_text(encode("say", Some("s_1"), 0.2, 3, &json!({"text": "Gotowe."})))
+                .unwrap();
+            let voice = vec![1u8; 24_000]; // 0.5 s
+            brain
+                .send_binary(media::encode(MediaKind::VoiceOut, 0.3, 1, &voice))
+                .unwrap();
+            brain
+                .send_text(encode("task.updated", Some("s_1"), 0.4, 4, &task("done")))
+                .unwrap();
+            // Keep the socket open until the client is done with it.
+            while let Ok(Some(m)) = brain.recv(Duration::from_secs(3)) {
+                if matches!(m, Incoming::Closed) {
+                    break;
+                }
+            }
+            audio
+        });
+
+        let played = Arc::new(Mutex::new(Vec::new()));
+        let sink = played.clone();
+        // Quiet room, a 1.2 s request, a pause; then the recording ends.
+        let mic = FakeMic::new([tone(600, -70.0), speechy(1200, -25.0), tone(1500, -70.0)]);
+        let io = VoiceIo {
+            mic: Box::new(mic),
+            player: Some(Box::new(move |pcm: &[u8]| sink.lock().unwrap().extend_from_slice(pcm))),
+        };
+        let mut cfg = ClientConfig::new("freefall-linux/0.6");
+        cfg.voice_out = true;
+        let mut c = Client::new(cfg, transport, fakes::backends(None).0);
+        assert_eq!(c.start(Duration::from_secs(5)).unwrap().voice_out, Some(true));
+        let a = parse_args(&["--voice".to_string(), "--fake".to_string()]).unwrap();
+        let mut lines = Vec::new();
+        let result = voice_loop(&mut c, io, &a, &mut || false, &mut |l| lines.push(l));
+        // The second listen reads the end of the recording.
+        assert_eq!(result.unwrap_err(), "the recording ended");
+        assert!(
+            c.voice_playing(Duration::ZERO),
+            "the reply plays: the mic is muted meanwhile"
+        );
+        drop(c);
+        let audio = brain_side.join().unwrap();
+        // Lead-in, the speech and the pause, in whole 20 ms frames: more than the speech alone.
+        assert!(audio >= 1200 * 48, "{audio} bytes sent");
+        assert_eq!(played.lock().unwrap().len(), 24_000);
+        assert_eq!(
+            lines,
+            [LISTENING, "heard: Otwórz Firefoxa", "say: Gotowe.", LISTENING].map(String::from)
+        );
+    }
+
+    #[test]
+    fn voice_needs_a_microphone_and_no_text() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert!(parse_args(&s(&["--voice"])).unwrap().voice);
+        assert!(
+            parse_args(&s(&["--voice", "--text", "hi"]))
+                .unwrap_err()
+                .contains("leave out --text")
+        );
+        let a = parse_args(&s(&["--voice", "--fake"])).unwrap();
+        // A run with no microphone hook refuses before connecting.
+        let err = run_with_output("t", &a, fakes::backends(None).0, RunHooks::fake(), |_| {}).unwrap_err();
+        assert_eq!(err, NO_MICROPHONE);
     }
 
     #[test]

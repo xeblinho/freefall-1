@@ -628,6 +628,9 @@ class Session:
         self.app_notes = getattr(cfg, "app_notes", True)  # per-app notes in the prompt
         self.last_error = None
         self.capabilities = set()
+        # Spoken replies (audio/speak.py), set in create() when the brain
+        # speaks (cfg.speak) and the client plays voice_out.
+        self.speaker = None
         # The Drive ask (drive.request): the one open request id, how it was
         # answered (voice or text, when the brain heard it), the request
         # counter, and the running task's deadline (the ask's wait is added).
@@ -700,6 +703,8 @@ class Session:
         await self.emit("say", text=decider_failure.ask_notice(cls))
 
     async def emit(self, kind, **data):
+        if kind == "say" and self.speaker is not None:
+            self.speaker.say(data.get("text", ""))
         if self.ws is not None:
             # Errors, task records, the status label and live state: no key
             # reaches the client. Only those: computer.commands carries the
@@ -722,6 +727,29 @@ class Session:
                     allow_nan=False,
                 )
             )
+
+    async def start_speaker(self):
+        """Spoken replies for this session: only when the brain speaks
+        (cfg.speak) and the client plays voice_out. A voice that cannot load
+        is said once in the log; the session goes on without it."""
+        spec = getattr(self.cfg, "speak", "")
+        if not spec or "voice.out" not in self.capabilities or self.live is not None:
+            return
+        from ..audio import speak
+
+        try:
+            voice = await asyncio.to_thread(speak.load, spec, getattr(self.cfg, "speak_voice", speak.VOICE))
+        except Exception as exc:
+            log(f"spoken replies off: {exc}")
+            return
+        self.speaker = speak.Speaker(
+            voice, lambda pcm: self.emit_media(3, pcm), spoken=getattr(self.cfg, "stt_language", "")
+        )
+
+    def hush(self):
+        """Stop the spoken reply: the user talks again or stopped the task."""
+        if (speaker := getattr(self, "speaker", None)) is not None:
+            speaker.hush()
 
     async def emit_media(self, kind, payload):
         """Binary frame to the client (kind 3 = agent voice, PCM16 24 kHz)."""
@@ -833,6 +861,7 @@ class Session:
         # the Windows and Linux clients name the missing key before their
         # consent question and first frame (public #2555). The Mac app has its
         # own key screen. Report the variable name, never its value.
+        await self.start_speaker()
         startup = {}
         if platform in ("windows", "linux"):
             load_task_modules()  # MissingKey
@@ -860,6 +889,7 @@ class Session:
             **({"drive_ask": True} if "drive.ask" in self.capabilities else {}),
             **({"target_switch": True} if "target.switch" in self.capabilities else {}),
             **({"owner_proof": self.owner_proof} if self.owner_proof else {}),
+            **({"voice_out": True} if self.speaker is not None else {}),
         )
         await self.emit("computer.label.updated", label=self.status)
         # Answered: the app starts its screen capture now, and the task path
@@ -959,6 +989,7 @@ class Session:
                 self.audio_overflow = True
                 return
             if not self.audio:
+                self.hush()  # the user talks: the last reply stops
                 self.start_warming()  # the first audio of a request: the user is talking
             self.audio.extend(payload)
             self.feed_early(payload)
@@ -3066,6 +3097,7 @@ class Session:
         could not bound it: a cancelled gather still waits for its jobs.
         `reason`: why the task stopped, for its stop record."""
         self.stopping = True
+        self.hush()
         try:
             cancelled = []
             tools = []
@@ -3144,6 +3176,8 @@ class Session:
             if self.capture:
                 cleanup.callback(self.capture.stop)
             cleanup.push_async_callback(self.live_stop, notify=False)
+            if self.speaker is not None:
+                cleanup.push_async_callback(self.speaker.close)
             if self.warming and not self.warming.done():
                 self.warming.cancel()  # a half-started app-server is closed by shared_client
                 with suppress(asyncio.CancelledError):

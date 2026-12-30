@@ -100,6 +100,8 @@ def _config_from_args(args) -> Config:
         "stt": getattr(args, "stt", None),
         "stt_language": getattr(args, "stt_language", None),
         "voice_hangover": getattr(args, "voice_hangover", None),
+        "speak": getattr(args, "speak", None),
+        "speak_voice": getattr(args, "speak_voice", None),
         "runs_dir": getattr(args, "runs_dir", None),
         "pointer": getattr(args, "pointer", None),
     }
@@ -136,6 +138,7 @@ def _key_vendor(spec: str) -> str | None:
         "whisper-local",
         "chatgpt",
         "codex",
+        "claude-code",
         "parakeet",
         "canary",
         "whisper",
@@ -1968,6 +1971,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="the app's model choice: used unless the config file or the environment sets provider",
     )
     serve.add_argument("--stt-language", metavar="CODE", help=STT_LANGUAGE_HELP)
+    serve.add_argument(
+        "--speak",
+        nargs="?",
+        const="supertonic:3",
+        metavar="VOICE",
+        help="speak say lines on this computer to clients that play voice (freefall-linux --voice); "
+        "supertonic:3 (the default for a bare --speak) reads English, Polish and 29 more languages. "
+        "Install it first: freefall speech-model install supertonic:3",
+    )
+    serve.add_argument("--speak-voice", metavar="STYLE", help="Supertonic voice style: F1-F5 or M1-M5 (default F1)")
     serve.add_argument("--runs-dir", help="write a JSONL timing log per app session here (local only)")
     serve.add_argument("--pointer", help="pointer lane for `point` lines: dexter or dexter:ws://host:port/ws")
     serve.add_argument(
@@ -1977,13 +1990,15 @@ def build_parser() -> argparse.ArgumentParser:
         "FREEFALL_DECIDER / FREEFALL_STT or --decider / --stt), never just because its key is set",
     )
     serve.set_defaults(func=cmd_serve)
-    speech = sub.add_parser("speech-model", help="on-device speech-to-text: download, check or remove the model")
+    speech = sub.add_parser(
+        "speech-model", help="on-device speech-to-text or voice: download, check or remove the model"
+    )
     speech.add_argument("action", choices=["install", "status", "remove"])
     speech.add_argument(
         "model",
         nargs="?",
         default="parakeet:v3",
-        choices=["parakeet:v3", "canary:180m-flash", "whisper:small", "whisper:turbo"],
+        choices=["parakeet:v3", "canary:180m-flash", "whisper:small", "whisper:turbo", "supertonic:3"],
     )
     speech.set_defaults(func=cmd_speech_model)
     mcp = sub.add_parser("mcp", help="expose local brain tools over stdio or HTTP")
@@ -2327,6 +2342,13 @@ def cmd_serve(args):
         if why := local_speech.problem(cfg.stt):
             print(f"note: push to talk will not work yet. {why}", flush=True)
         local_speech.preload(cfg.stt)
+    if cfg.speak:
+        from .audio import speak
+
+        if why := speak.problem(cfg.speak):
+            print(f"note: spoken replies are off. {why}", flush=True)
+        else:
+            print(f"spoken replies: {cfg.speak} voice {cfg.speak_voice} (clients that play voice)", flush=True)
     if cfg.pointer and cfg.pointer.strip().lower() not in ("off", "none"):
         from .point import PointerError, pointer_url
 
@@ -2410,6 +2432,9 @@ def cmd_speech_model(args):
             return 0
         if not runtime:
             print("needs-runtime", flush=True)
+        # Speech-to-text models only: Freefall.app lists these lines as its
+        # transcription choices. A voice (supertonic:3) is installed the same
+        # way; `freefall serve --speak` says whether it is ready.
         for spec in local_speech.MODELS:
             print(spec, "ready" if runtime and local_speech.installed(spec) else "missing", flush=True)
         return 0

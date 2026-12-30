@@ -432,6 +432,7 @@
         "drive_ask": {"type": "boolean", "description": "Only to a client whose capabilities include drive.ask: in Background the brain may send drive.request when a step needs Drive. Absent from older brains."},
         "target_switch": {"type": "boolean", "description": "Only to a client whose capabilities include target.switch: in Background with a target app on screen capture, an open of another app may move the target (observed.retargeted). Absent from older brains."},
         "voice_local": {"type": "boolean", "description": "speech-to-text runs on this Mac (whisper-local); Live is refused"},
+        "voice_out": {"type": "boolean", "description": "The brain speaks its say lines on this computer (config speak) and sends them as voice_out media (kind 3) to this client, which announced voice.out. Absent: no spoken replies outside Live."},
         "screen_local": {"type": "boolean", "description": "Outside Live, no frame or app text leaves this computer: the planner, the safety check and the pointer model run on it, and so does every one an MCP caller may pick. Absent from older brains."},
         "owner_proof": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "Only to the session that proved the owner token: hex HMAC-SHA256(owner token, \"freefall owner brain\\n\" + owner_nonce). The app sends nothing else until it checks."}
       },

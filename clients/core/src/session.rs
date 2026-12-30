@@ -41,6 +41,9 @@ pub struct ClientConfig {
     /// Black out password manager windows in every frame (on by default;
     /// `--show-password-managers` turns it off).
     pub hide_password_managers: bool,
+    /// Announce `voice.out`: this client plays the brain's spoken replies
+    /// (`--voice` with a player).
+    pub voice_out: bool,
 }
 
 impl ClientConfig {
@@ -54,6 +57,7 @@ impl ClientConfig {
             platform: platform_of(client_name).map(str::to_string),
             owner_token: None,
             hide_password_managers: true,
+            voice_out: false,
         }
     }
 }
@@ -280,6 +284,9 @@ pub struct Client<T: Transport> {
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
     pub said: Vec<String>,
+    /// Titles of the user's tasks as the brain reported them (for a spoken
+    /// request: what it heard), oldest first.
+    pub heard: Vec<String>,
     pub labels: Vec<String>,
     pub results: Vec<CommandResult>,
     /// Local Windows diagnostics, kept separate from the session log and wire results.
@@ -299,6 +306,12 @@ pub struct Client<T: Transport> {
     /// The hold reported in `client.state` while the Private-mode target has
     /// no window on screen: the reason and since when (public #3401).
     frames_held: Option<(String, f64)>,
+    /// Where the brain's spoken replies go (`--voice`), and until when what
+    /// it was given plays.
+    player: Option<crate::voice::Player>,
+    voice_until: Option<Instant>,
+    /// Sequence numbers of the `audio_in` frames sent.
+    audio_seq: u32,
 }
 
 /// `frames_held` while the Private-mode target has no window on screen. X11
@@ -337,6 +350,7 @@ impl<T: Transport> Client<T> {
             secure_focus: false,
             log: Vec::new(),
             said: Vec::new(),
+            heard: Vec::new(),
             labels: Vec::new(),
             results: Vec::new(),
             refusals: Vec::new(),
@@ -346,7 +360,52 @@ impl<T: Transport> Client<T> {
             reported_focus: None,
             unread: VecDeque::new(),
             frames_held: None,
+            player: None,
+            voice_until: None,
+            audio_seq: 0,
         }
+    }
+
+    /// Play the brain's spoken replies here (`voice_out`, kind 3).
+    pub fn set_player(&mut self, player: crate::voice::Player) {
+        self.player = Some(player);
+    }
+
+    /// Whether a spoken reply is playing, or ended less than `tail` ago (its
+    /// echo may still reach the microphone).
+    pub fn voice_playing(&self, tail: Duration) -> bool {
+        self.voice_until.is_some_and(|until| Instant::now() < until + tail)
+    }
+
+    /// Send microphone audio (PCM16 24 kHz mono) as `audio_in`.
+    pub fn send_audio(&mut self, pcm: &[u8]) -> Result<(), String> {
+        if pcm.is_empty() {
+            return Ok(());
+        }
+        self.audio_seq = self.audio_seq.wrapping_add(1);
+        let frame = media::encode(MediaKind::AudioIn, self.now(), self.audio_seq, pcm);
+        self.t.send_binary(frame)
+    }
+
+    /// The utterance is over: the brain transcribes what `send_audio` sent.
+    pub fn end_audio(&mut self) -> Result<(), String> {
+        self.send(ev::INPUT_AUDIO_END, &json!({}))
+    }
+
+    /// A binary frame from the brain: spoken replies go to the player; any
+    /// other kind, or voice with no player, is dropped.
+    fn on_binary(&mut self, frame: &[u8]) {
+        let Ok((MediaKind::VoiceOut, _, _, pcm)) = media::decode(frame) else {
+            return;
+        };
+        let Some(player) = self.player.as_mut() else {
+            return;
+        };
+        player(pcm);
+        let from = self
+            .voice_until
+            .map_or_else(Instant::now, |until| until.max(Instant::now()));
+        self.voice_until = Some(from + crate::voice::duration_of(pcm));
     }
 
     /// Read the brain socket for up to `timeout` without acting on anything:
@@ -409,6 +468,9 @@ impl<T: Transport> Client<T> {
         let mut capabilities = vec![CAPABILITIES[0].to_string()];
         if target_app.is_some() {
             capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
+        }
+        if self.cfg.voice_out {
+            capabilities.push("voice.out".to_string());
         }
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
@@ -642,7 +704,10 @@ impl<T: Transport> Client<T> {
         let text = match incoming {
             // Only when nothing has arrived: a stop already sent comes first.
             None => return self.run_queue().map(|_| None),
-            Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
+            Some(Incoming::Binary(b)) => {
+                self.on_binary(&b); // the agent's voice, when this client plays it
+                return Ok(None);
+            }
             Some(Incoming::Closed) => return Err(closed(self.t.close_reason())),
             Some(Incoming::Text(t)) => t,
         };
@@ -714,7 +779,13 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
-            BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
+            BrainEvent::TaskUpdated(t) => {
+                // A spoken request's task is titled with what the brain heard.
+                if t.origin.as_deref() == Some("user") && self.heard.last() != Some(&t.title) {
+                    self.heard.push(t.title.clone());
+                }
+            }
+            BrainEvent::Other(_) => {}
         }
         Ok(())
     }

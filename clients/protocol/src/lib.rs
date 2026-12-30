@@ -411,6 +411,10 @@ pub struct SessionCreated {
     /// Speech-to-text runs on this computer. Absent from older brains.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice_local: Option<bool>,
+    /// The brain speaks its say lines and sends them as voice_out media
+    /// (kind 3). Absent when it does not (older brains, `speak` off).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_out: Option<bool>,
     /// Outside Live, no frame or app text leaves the brain's computer: its
     /// planner, safety check and pointer run there. Absent from older brains;
     /// anything but `true` counts as "may leave" (a garbled value too).

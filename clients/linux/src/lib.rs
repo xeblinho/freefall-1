@@ -13,6 +13,8 @@
 //!   (`pipewire` feature); the user's choice is remembered with a restore
 //!   token ([`restore`]); drive-mode input through the RemoteDesktop portal;
 //!   the GlobalShortcuts portal binds a stop shortcut that stops everything.
+//! - Voice ([`audio`]): `--voice` records the default microphone with
+//!   `pw-record` and plays the brain's spoken replies with `pw-play`.
 //! - A stop on any desktop ([`stopfile`]): `freefall-linux stop` or SIGUSR1,
 //!   for desktops that bind no stop shortcut (GNOME without an app id or
 //!   before 48, Hyprland).
@@ -33,6 +35,7 @@
 //! mapping, portal parsing) are pure and tested on any OS.
 
 pub mod atspi;
+pub mod audio;
 pub mod ax;
 pub mod display;
 pub mod frames;
@@ -65,6 +68,7 @@ use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::protocol::Mode;
 use freefall_client_core::runner::{self, Args, FAKE_TARGET, RunHooks, WindowChanged};
 use freefall_client_core::session::UserMonitor;
+use freefall_client_core::voice::VoiceIo;
 
 use crate::monitor::{ChannelMonitor, StopMethods};
 
@@ -216,8 +220,38 @@ pub fn run_real(a: &Args, mut output: impl FnMut(String)) -> Result<(), String> 
         consent: Some(Gate::terminal(a.yes).sharing(disclosure(a, &real.stops))),
         owner_token: None,
         window_changed: real.window_changed,
+        voice: if a.voice { Some(voice_io(&mut output)?) } else { None },
     };
     runner::run_with_output(CLIENT_NAME, a, real.backends, hooks, output)
+}
+
+/// The microphone and speaker of a `--voice` run. No speaker is no error:
+/// the replies are printed anyway.
+fn voice_io(output: &mut impl FnMut(String)) -> Result<VoiceIo, String> {
+    // pw-record must exist; the microphone itself opens when the run listens.
+    which("pw-record").ok_or("--voice needs pw-record (PipeWire's pw-cat tools; on Arch: pacman -S pipewire)")?;
+    let mic = audio::LazyMic::default();
+    let player = match audio::PwPlayer::start() {
+        Ok(p) => Some(p.into_player()),
+        Err(e) => {
+            output(format!("{e}; replies are printed only"));
+            None
+        }
+    };
+    Ok(VoiceIo {
+        mic: Box::new(mic),
+        player,
+    })
+}
+
+/// The first `name` on PATH (or the program FREEFALL_PW_RECORD names).
+fn which(name: &str) -> Option<std::path::PathBuf> {
+    if let Some(p) = std::env::var_os("FREEFALL_PW_RECORD").filter(|p| !p.is_empty()) {
+        return Some(p.into());
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|d| d.join(name))
+        .find(|p| p.is_file())
 }
 
 /// The core's `UserMonitor`: the session polls it between brain messages and
@@ -262,9 +296,24 @@ pub fn main() -> i32 {
     // A run without --text only checks the connection: it builds no screen
     // backend at all (on Wayland that would open the screen-share dialog and
     // a PipeWire stream), so the fake ones stand in and no frame is sent.
-    let result = if a.fake || a.text.is_none() {
+    let result = if a.fake || (a.text.is_none() && !a.voice) {
         let backends = fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET)).0;
-        runner::run_with_output(CLIENT_NAME, &a, backends, RunHooks::fake(), print)
+        // --fake --voice: the simulated desktop with the real (or the
+        // FREEFALL_PW_RECORD) microphone, for trying the voice loop safely.
+        let mut print = print;
+        match a.voice.then(|| voice_io(&mut print)).transpose() {
+            Ok(voice) => runner::run_with_output(
+                CLIENT_NAME,
+                &a,
+                backends,
+                RunHooks {
+                    voice,
+                    ..RunHooks::fake()
+                },
+                print,
+            ),
+            Err(e) => Err(e),
+        }
     } else {
         run_real(&a, print)
     };

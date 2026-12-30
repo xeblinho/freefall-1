@@ -27,7 +27,7 @@ LOCAL_VENDORS = frozenset({"ollama", "lmstudio"})
 # Scripted planners with no model behind them.
 FAKE_VENDORS = frozenset({"fake", "demo", "scripted"})
 # Billed as a subscription, not per request (the ChatGPT plan).
-PLAN_VENDORS = frozenset({"chatgpt", "codex"})
+PLAN_VENDORS = frozenset({"chatgpt", "codex", "claude-code"})
 
 
 def _short(s: Any) -> str:

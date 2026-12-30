@@ -420,6 +420,11 @@ class Config:
     # 500 ms plus 800 ms per second already spoken, up to 2.5 s; "fixed"
     # ends after 500 ms of silence, as before.
     voice_hangover: str = "adaptive"
+    # Spoken replies on this computer (audio/speak.py): "" = off, or
+    # "supertonic:3" (freefall speech-model install supertonic:3). Only for
+    # clients that announce the voice.out capability (freefall-linux --voice).
+    speak: str = ""
+    speak_voice: str = "F1"  # Supertonic voice style: F1-F5, M1-M5
 
     # live mode (README: Live mode)
     live_provider: str = "gemini-live:gemini-live-1"

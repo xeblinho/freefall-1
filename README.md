@@ -29,6 +29,8 @@ Freefall is a voice and screen agent for Mac, Windows and Linux (Windows and Lin
 > - Code: [https://github.com/walidboulanouar/freefall](https://github.com/walidboulanouar/freefall). Downloads: only from its [Releases page](https://github.com/walidboulanouar/freefall/releases).
 > - Not ours: freefall.site, freefall.sh, freefallcheck.com and look-alike repos such as github.com/hawerjamon/freefall. Do not download from them or trust them.
 
+> **This fork** ([xeblinho/freefall-1](https://github.com/xeblinho/freefall-1)) adds hands-free voice to the Linux client with spoken replies on this computer (Polish and English), and `claude-code:`, a planner that uses your Claude plan. See [Talk to it on Linux](#talk-to-it-on-linux-in-polish-or-english).
+
 ## Quickstart (Mac)
 
 1. **Install.** In Terminal, run `curl -fsSL https://walidboulanouar.github.io/freefall/install.sh | sh`. It checks the download, installs Freefall.app and opens it. Or use the DMG ([below](#install)).
@@ -282,6 +284,27 @@ freefall notes                                                         # list th
 freefall notes remove Mail                                             # or: freefall notes clear
 ```
 
+### Talk to it on Linux, in Polish or English
+
+`freefall-linux --voice` listens on the default microphone (PipeWire's `pw-record`), sends each request when you pause, and plays the reply the brain speaks (`pw-play`). The brain hears you with Parakeet v3 and speaks with Supertonic 3, both on this computer; each sentence of a reply is read in its own language, so a Polish answer that names an English button still sounds right. With `claude-code:` the planner is your Claude plan, so no API key is needed at all. Set up once (Arch: `pacman -S pipewire rust clang uv`):
+
+```bash
+uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python -e '.[local-stt]'
+.venv/bin/freefall speech-model install parakeet:v3     # hears Polish, English and 23 more (670 MB)
+.venv/bin/freefall speech-model install supertonic:3    # speaks them (400 MB)
+cargo build --release --locked --manifest-path clients/Cargo.toml -p freefall-linux --features pipewire
+```
+
+Then, in two terminals:
+
+```bash
+.venv/bin/freefall serve --provider claude-code:sonnet --decider local \
+  --stt parakeet:v3 --stt-language pl --speak
+clients/target/release/freefall-linux --voice --mode guide      # answers and points, never acts
+```
+
+`--stt-language pl` tells the planner you speak Polish, so it answers in Polish; English still works. `--mode dry-run` (the default) shows what it would click; `--mode background --private firefox` acts on that one app. `--speak-voice M1` picks another voice (F1-F5, M1-M5). While a reply plays the microphone is muted, so Freefall never hears itself; press Esc twice or run `freefall-linux stop` to stop everything. `--seconds` is the limit for each request (30 by default). To try it without your screen, add `--fake` to the client: it shows the brain a test picture instead.
+
 ## Live mode (preview)
 
 Live mode keeps one realtime multimodal model connected: it hears you continuously, sees the screen as it changes (about one frame per second while you talk, fewer when idle) and acts through tool calls while you are still speaking. It is separate from the `--live` flag, which only turns off dry-run.
@@ -443,6 +466,7 @@ Run `freefall serve` with the app connected and the MCP server drives the app th
 | `openrouter:<model id>` | any model on OpenRouter, e.g. `openrouter:openai/gpt-6.1-terra` (default), or Claude Fable 5.2, Claude Opus 5.6, GPT-6.3 Astra, GPT-6 Luna |
 | `deepseek:<model>` | DeepSeek Chat Completions, streamed with thinking off, e.g. `deepseek:deepseek-flash` (`deepseek-v4-pro` cannot read images) |
 | `ollama:<model>`, `lmstudio:<model>`, `vllm:<model>`, `openai-compatible:<model>` | local or self-hosted servers |
+| `claude-code:` or `claude-code:<model>` | your Claude plan (Pro, Max), no API key: runs the Claude Code CLI you installed and signed in with (`claude`, then /login), once per turn, with no tools, no MCP servers, no settings and no saved session, in an empty folder; `<model>` is `sonnet`, `haiku`, `opus` or a full model id. About 1 s per turn on top of the model, and it counts against the plan's usage limits. See [Talk to it on Linux](#talk-to-it-on-linux-in-polish-or-english) |
 | `chatgpt:` or `chatgpt:<model>` | your ChatGPT plan, no API key: runs the Codex CLI you installed and signed in with (`codex login`), locked down (no shell, apps, web search or MCP servers, read-only, ephemeral) to one tool that returns command lines. In the app: Settings > Models > Use my ChatGPT plan |
 
 Decision models (`--decider`): `openai:gpt-6-luna` (OpenAI Decisions API), `structured:<provider string>` (JSON answers from any provider above), `jev` (TypeSafe), `jev:openrouter:typesafe/jev-1.14` (Jev through OpenRouter's Decisions API, same OpenRouter key as the planner), `nemotron` (NVIDIA Nemotron 3.5 Decision 8B on your own vLLM or SGLang server, no key, text only: frames are not sent, the safety gate keeps its offline check as a floor, a malformed or empty reply asks instead of running, and Live mode's `check` tool and MCP `decide` do not work; `FREEFALL_NEMOTRON_BASE_URL`, default `http://127.0.0.1:8000/v1`), `local` (offline heuristics, used when no key is set).

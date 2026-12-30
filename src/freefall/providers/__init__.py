@@ -32,6 +32,7 @@ VENDORS: dict[str, str] = {
     "vllm": "openai_compatible",
     "chatgpt": "chatgpt",
     "codex": "chatgpt",
+    "claude-code": "claude_code",
     "fake": "fake",
 }
 
@@ -60,7 +61,8 @@ def spec_problem(spec: str) -> str | None:
     vendor, model = split_spec(spec)
     if VENDORS.get(vendor) is None:
         return f"unknown provider vendor {vendor!r}; known: {', '.join(sorted(VENDORS))}"
-    if not model and vendor not in ("fake", "chatgpt", "codex"):  # chatgpt: = Codex's default model
+    # chatgpt: = Codex's default model; claude-code: = Claude Code's default model
+    if not model and vendor not in ("fake", "chatgpt", "codex", "claude-code"):
         return f"provider spec {spec!r} needs a model, e.g. {vendor}:<model>"
     return None
 

@@ -33,7 +33,7 @@ fn company(vendor: &str) -> Option<&'static str> {
         "openrouter" => "OpenRouter",
         "openai" | "openai-responses" | "openai-realtime" | "realtime" | "openai-decisions" | "decisions"
         | "chatgpt" | "codex" => "OpenAI",
-        "anthropic" | "claude" => "Anthropic",
+        "anthropic" | "claude" | "claude-code" => "Anthropic",
         "gemini" | "google" | "gemini-live" | "gemini-computer-use" => "Google",
         "deepseek" => "DeepSeek",
         "dashscope" | "qwen" | "qwen-omni" => "Alibaba Cloud",
@@ -297,6 +297,7 @@ mod tests {
             decider: Some(decider.into()),
             stt: Some(stt.into()),
             voice_local: Some(voice_local),
+            voice_out: None,
             // What a brain with a local planner and safety check reports;
             // hosted companies are named whatever it says.
             screen_local: Some(true),

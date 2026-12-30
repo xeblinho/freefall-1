@@ -338,6 +338,7 @@ mod tests {
             decider: Some("local".into()),
             stt: Some("off".into()),
             voice_local: Some(false),
+            voice_out: None,
             screen_local,
             owner_proof: None,
         };

@@ -188,6 +188,67 @@ MODELS = {
 }
 DEFAULT = "parakeet:v3"
 
+# On-device voices for spoken replies (audio/speak.py). Installed, checked and
+# removed like the speech models, but never picked for speech-to-text.
+# Supertonic 3 by Supertone: 31 languages, English and Polish among them.
+# Code MIT, model OpenRAIL-M (https://huggingface.co/Supertone/supertonic-3).
+_SUPERTONIC_VOICES = {
+    "F1": (292046, "bbdec6ee00231c2c742ad05483df5334cab3b52fda3ba38e6a07059c4563dbc2"),
+    "F2": (292423, "7c722c6a72707b1a77f035d67f0d1351ba187738e06f7683e8c72b1df3477fc6"),
+    "F3": (290794, "12f6ef2573baa2defa1128069cb59f203e3ab67c92af77b42df8a0e3a2f7c6ab"),
+    "F4": (291808, "c2fa764c1225a76dfc3e2c73e8aa4f70d9ee48793860eb34c295fff01c2e032b"),
+    "F5": (291479, "45966e73316415626cf41a7d1c6f3b4c70dbc1ba2bee5c1978ef0ce33244fc8d"),
+    "M1": (291748, "e35604687f5d23694b8e91593a93eec0e4eca6c0b02bb8ed69139ab2ea6b0a5b"),
+    "M2": (292055, "b76cbf62bac707c710cf0ae5aba5e31eea1a6339a9734bfae33ab98499534a50"),
+    "M3": (290198, "ea1ac35ccb91b0d7ecad533a2fbd0eec10c91513d8951e3b25fbba99954e159b"),
+    "M4": (291522, "ca8eefad4fcd989c9379032ff3e50738adc547eeb5e221b82593a6d7b3bac303"),
+    "M5": (291469, "dd22b92740314321f8ae11c5e87f8dd60d060f15dd3a632b5adf77f471f77af2"),
+}
+VOICES = {
+    "supertonic:3": LocalModel(
+        "supertonic-3",
+        "Supertone/supertonic-3",
+        "3cadd1ee6394adea1bd021217a0e650ede09a323",
+        {
+            "duration_predictor.onnx": (
+                "onnx/duration_predictor.onnx",
+                3700147,
+                "c3eb91414d5ff8a7a239b7fe9e34e7e2bf8a8140d8375ffb14718b1c639325db",
+            ),
+            "text_encoder.onnx": (
+                "onnx/text_encoder.onnx",
+                36416150,
+                "c7befd5ea8c3119769e8a6c1486c4edc6a3bc8365c67621c881bbb774b9902ff",
+            ),
+            "vector_estimator.onnx": (
+                "onnx/vector_estimator.onnx",
+                256534781,
+                "883ac868ea0275ef0e991524dc64f16b3c0376efd7c320af6b53f5b780d7c61c",
+            ),
+            "vocoder.onnx": (
+                "onnx/vocoder.onnx",
+                101424195,
+                "085de76dd8e8d5836d6ca66826601f615939218f90e519f70ee8a36ed2a4c4ba",
+            ),
+            "tts.json": ("onnx/tts.json", 8253, "42078d3aef1cd43ab43021f3c54f47d2d75ceb4e75f627f118890128b06a0d09"),
+            "unicode_indexer.json": (
+                "onnx/unicode_indexer.json",
+                277676,
+                "9bf7346e43883a81f8645c81224f786d43c5b57f3641f6e7671a7d6c493cb24f",
+            ),
+            "LICENSE": ("LICENSE", 15007, "0d944a9110fed9a9602d60e0423a272903e7bd21ab060490774efc77c2275e9f"),
+            **{f"{v}.json": (f"voice_styles/{v}.json", n, sha) for v, (n, sha) in _SUPERTONIC_VOICES.items()},
+        },
+        "supertonic",
+        "",
+    ),
+}
+
+
+def _entry(spec: str) -> LocalModel:
+    """A speech model or a voice; KeyError for anything else."""
+    return MODELS[spec] if spec in MODELS else VOICES[spec]
+
 
 def is_local(spec: str) -> bool:
     return spec in MODELS
@@ -217,7 +278,7 @@ def models_root() -> Path:
 
 
 def model_dir(spec: str) -> Path:
-    return models_root() / MODELS[spec].folder
+    return models_root() / _entry(spec).folder
 
 
 def other_copies() -> list[Path]:
@@ -305,7 +366,7 @@ def downloaded(exclude: str | set[str] = "", *, language_hint: str = "") -> str 
 def installed(spec: str) -> bool:
     """Sizes only: the hashes were checked when the files were written."""
     folder = model_dir(spec)
-    for name, (_, size, _) in MODELS[spec].files.items():
+    for name, (_, size, _) in _entry(spec).files.items():
         # A concurrent removal can race separate checks for type and size.
         try:
             info = (folder / name).stat()
@@ -394,7 +455,7 @@ def install(
     its hash matched, so a stopped download never looks installed."""
     import httpx  # only a download needs it; the brain imports this module at start
 
-    model = MODELS[spec]
+    model = _entry(spec)
     folder = model_dir(spec)
     try:
         folder.mkdir(parents=True, exist_ok=True)
